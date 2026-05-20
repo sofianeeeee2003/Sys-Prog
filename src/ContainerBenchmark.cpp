@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <list>
 #include <sstream>
 #include <string>
@@ -52,6 +53,29 @@ std::string extractSizeLabel(const std::string& fileName) {
     return digits.empty() ? "unknown" : digits;
 }
 
+std::string strategyToString(SplitStrategy strategy) {
+    if (strategy == SplitStrategy::Strategy1) {
+        return "Strategy 1";
+    }
+    return "Strategy 2";
+}
+
+std::string strategyFileTag(SplitStrategy strategy) {
+    if (strategy == SplitStrategy::Strategy1) {
+        return "s1";
+    }
+    return "s2";
+}
+
+std::string buildOutputFileName(
+    const std::string& containerName,
+    const std::string& groupName,
+    const std::string& sizeLabel,
+    SplitStrategy strategy
+) {
+    return "output/" + containerName + "_" + strategyFileTag(strategy) + "_" + groupName + "_" + sizeLabel + ".txt";
+}
+
 template <typename Container>
 Container loadContainerFromFile(const std::string& fileName) {
     std::ifstream file(fileName);
@@ -76,7 +100,6 @@ Container loadContainerFromFile(const std::string& fileName) {
         }
 
         std::istringstream row(line);
-
         std::string name;
         std::string surname;
 
@@ -120,30 +143,89 @@ void calculateFinalGrades(Container& students, CalculationMethod method) {
     }
 }
 
+void sortContainer(std::vector<Person>& students) {
+    std::sort(students.begin(), students.end(), compareBySurname);
+}
+
+void sortContainer(std::deque<Person>& students) {
+    std::sort(students.begin(), students.end(), compareBySurname);
+}
+
+void sortContainer(std::list<Person>& students) {
+    students.sort(compareBySurname);
+}
+
+void shrinkContainer(std::vector<Person>& students) {
+    students.shrink_to_fit();
+}
+
+void shrinkContainer(std::deque<Person>& students) {
+    students.shrink_to_fit();
+}
+
 template <typename Container>
-void splitContainer(const Container& all,
-                    Container& failed,
-                    Container& passed,
-                    CalculationMethod method) {
+void splitStrategy1(const Container& students, Container& failed, Container& passed) {
     failed.clear();
     passed.clear();
 
-    for (const auto& original : all) {
-        Person student = original;
-        student.calculateFinalGrade(method);
-
+    for (const auto& student : students) {
         if (student.finalGrade() < 5.0) {
             failed.emplace_back(student);
-        } else {
+        }
+        else {
             passed.emplace_back(student);
         }
     }
 }
 
+void splitStrategy2(std::vector<Person>& students, std::vector<Person>& failed) {
+    failed.clear();
+
+    auto boundary = std::stable_partition(
+        students.begin(),
+        students.end(),
+        [](const Person& student) {
+            return student.finalGrade() >= 5.0;
+        }
+    );
+
+    std::copy(boundary, students.end(), std::back_inserter(failed));
+    students.erase(boundary, students.end());
+    shrinkContainer(students);
+}
+
+void splitStrategy2(std::deque<Person>& students, std::deque<Person>& failed) {
+    failed.clear();
+
+    auto boundary = std::stable_partition(
+        students.begin(),
+        students.end(),
+        [](const Person& student) {
+            return student.finalGrade() >= 5.0;
+        }
+    );
+
+    std::copy(boundary, students.end(), std::back_inserter(failed));
+    students.erase(boundary, students.end());
+    shrinkContainer(students);
+}
+
+void splitStrategy2(std::list<Person>& students, std::list<Person>& failed) {
+    failed.clear();
+
+    auto boundary = std::stable_partition(
+        students.begin(),
+        students.end(),
+        [](const Person& student) {
+            return student.finalGrade() >= 5.0;
+        }
+    );
+
+    failed.splice(failed.end(), students, boundary, students.end());
+}
+
 template <typename Container>
-void writeContainerToFile(const std::string& fileName,
-                          const Container& students,
-                          CalculationMethod method) {
+void writeContainerToFile(const std::string& fileName, const Container& students, CalculationMethod method) {
     std::filesystem::path path(fileName);
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path());
@@ -154,8 +236,7 @@ void writeContainerToFile(const std::string& fileName,
         throw FileOpenException("Could not create file: " + fileName);
     }
 
-    const std::string title =
-        (method == CalculationMethod::Average) ? "Final (Avg.)" : "Final (Med.)";
+    const std::string title = (method == CalculationMethod::Average) ? "Final (Avg.)" : "Final (Med.)";
 
     file << std::left << std::setw(20) << "Name"
          << std::setw(20) << "Surname"
@@ -165,44 +246,57 @@ void writeContainerToFile(const std::string& fileName,
 
     for (const auto& student : students) {
         const double finalValue =
-            (method == CalculationMethod::Average)
-                ? student.finalByAverage()
-                : student.finalByMedian();
+            (method == CalculationMethod::Average) ? student.finalByAverage() : student.finalByMedian();
 
         file << std::left << std::setw(20) << student.firstName()
              << std::setw(20) << student.surname()
-             << std::right << std::setw(15) << std::fixed << std::setprecision(2)
-             << finalValue << '\n';
+             << std::right << std::setw(15) << std::fixed << std::setprecision(2) << finalValue << '\n';
     }
 }
 
-BenchmarkResult benchmarkDequeFile(const std::string& fileName) {
+template <typename Container>
+BenchmarkResult benchmarkContainerFile(
+    const std::string& fileName,
+    const std::string& containerName,
+    SplitStrategy strategy
+) {
     const auto totalStart = Clock::now();
 
     const auto readStart = Clock::now();
-    std::deque<Person> students = loadContainerFromFile<std::deque<Person>>(fileName);
+    Container students = loadContainerFromFile<Container>(fileName);
     const auto readEnd = Clock::now();
 
     calculateFinalGrades(students, CalculationMethod::Average);
 
     const auto sortStart = Clock::now();
-    std::sort(students.begin(), students.end(), compareBySurname);
+    sortContainer(students);
     const auto sortEnd = Clock::now();
 
-    std::deque<Person> failed;
-    std::deque<Person> passed;
+    Container failed;
+    Container passed;
 
     const auto splitStart = Clock::now();
-    splitContainer(students, failed, passed, CalculationMethod::Average);
+    if (strategy == SplitStrategy::Strategy1) {
+        splitStrategy1(students, failed, passed);
+    }
+    else {
+        splitStrategy2(students, failed);
+    }
     const auto splitEnd = Clock::now();
 
     const std::string sizeLabel = extractSizeLabel(fileName);
-    const std::string failedFile = "output/deque_failed_" + sizeLabel + ".txt";
-    const std::string passedFile = "output/deque_passed_" + sizeLabel + ".txt";
+    const std::string failedFile = buildOutputFileName(containerName, "failed", sizeLabel, strategy);
+    const std::string passedFile = buildOutputFileName(containerName, "passed", sizeLabel, strategy);
 
     const auto writeStart = Clock::now();
-    writeContainerToFile(failedFile, failed, CalculationMethod::Average);
-    writeContainerToFile(passedFile, passed, CalculationMethod::Average);
+    if (strategy == SplitStrategy::Strategy1) {
+        writeContainerToFile(failedFile, failed, CalculationMethod::Average);
+        writeContainerToFile(passedFile, passed, CalculationMethod::Average);
+    }
+    else {
+        writeContainerToFile(failedFile, failed, CalculationMethod::Average);
+        writeContainerToFile(passedFile, students, CalculationMethod::Average);
+    }
     const auto writeEnd = Clock::now();
 
     const auto totalEnd = Clock::now();
@@ -217,50 +311,7 @@ BenchmarkResult benchmarkDequeFile(const std::string& fileName) {
     };
 }
 
-BenchmarkResult benchmarkListFile(const std::string& fileName) {
-    const auto totalStart = Clock::now();
-
-    const auto readStart = Clock::now();
-    std::list<Person> students = loadContainerFromFile<std::list<Person>>(fileName);
-    const auto readEnd = Clock::now();
-
-    calculateFinalGrades(students, CalculationMethod::Average);
-
-    const auto sortStart = Clock::now();
-    students.sort(compareBySurname);
-    const auto sortEnd = Clock::now();
-
-    std::list<Person> failed;
-    std::list<Person> passed;
-
-    const auto splitStart = Clock::now();
-    splitContainer(students, failed, passed, CalculationMethod::Average);
-    const auto splitEnd = Clock::now();
-
-    const std::string sizeLabel = extractSizeLabel(fileName);
-    const std::string failedFile = "output/list_failed_" + sizeLabel + ".txt";
-    const std::string passedFile = "output/list_passed_" + sizeLabel + ".txt";
-
-    const auto writeStart = Clock::now();
-    writeContainerToFile(failedFile, failed, CalculationMethod::Average);
-    writeContainerToFile(passedFile, passed, CalculationMethod::Average);
-    const auto writeEnd = Clock::now();
-
-    const auto totalEnd = Clock::now();
-
-    return {
-        fileName,
-        toMilliseconds(readEnd - readStart),
-        toMilliseconds(sortEnd - sortStart),
-        toMilliseconds(splitEnd - splitStart),
-        toMilliseconds(writeEnd - writeStart),
-        toMilliseconds(totalEnd - totalStart)
-    };
-}
-
-void writeRow(std::ostream& out,
-              const std::string& containerName,
-              const BenchmarkResult& result) {
+void writeRow(std::ostream& out, const std::string& containerName, const BenchmarkResult& result) {
     out << std::left << std::setw(10) << containerName
         << std::setw(24) << result.fileName
         << std::right << std::setw(12) << std::fixed << std::setprecision(2) << result.readMs
@@ -271,13 +322,15 @@ void writeRow(std::ostream& out,
 }
 }
 
-void benchmarkAllContainers() {
+void benchmarkAllContainers(SplitStrategy strategy) {
     std::filesystem::create_directories("benchmark");
 
     std::ofstream report("benchmark/all_containers_benchmark.txt");
     if (!report.is_open()) {
         throw FileOpenException("Could not create benchmark/all_containers_benchmark.txt");
     }
+
+    report << "Selected split strategy: " << strategyToString(strategy) << "\n\n";
 
     report << std::left << std::setw(10) << "Container"
            << std::setw(24) << "File"
@@ -289,7 +342,8 @@ void benchmarkAllContainers() {
 
     report << std::string(94, '-') << '\n';
 
-    std::cout << '\n';
+    std::cout << "\nSelected split strategy: " << strategyToString(strategy) << "\n\n";
+
     std::cout << std::left << std::setw(10) << "Container"
               << std::setw(24) << "File"
               << std::right << std::setw(12) << "Read(ms)"
@@ -301,9 +355,12 @@ void benchmarkAllContainers() {
     std::cout << std::string(94, '-') << '\n';
 
     for (const std::string& fileName : benchmarkFiles()) {
-        BenchmarkResult vectorResult = benchmarkOneFile(fileName);
-        BenchmarkResult dequeResult = benchmarkDequeFile(fileName);
-        BenchmarkResult listResult = benchmarkListFile(fileName);
+        BenchmarkResult vectorResult =
+            benchmarkContainerFile<std::vector<Person>>(fileName, "vector", strategy);
+        BenchmarkResult dequeResult =
+            benchmarkContainerFile<std::deque<Person>>(fileName, "deque", strategy);
+        BenchmarkResult listResult =
+            benchmarkContainerFile<std::list<Person>>(fileName, "list", strategy);
 
         writeRow(report, "vector", vectorResult);
         writeRow(report, "deque", dequeResult);
